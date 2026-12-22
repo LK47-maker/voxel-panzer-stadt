@@ -274,6 +274,7 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:none}
 <style>
 #altTag{text-shadow:none}
 .gpf{outline:4px solid #fff!important;outline-offset:2px}
+body:not(.p2p) .po,body.p2p .co{display:none}
 .nin{width:100%;height:44px;border:3px solid #111;border-radius:10px;background:#1a2638;color:#fff;font:inherit;font-size:18px;padding:0 12px;user-select:text;-webkit-user-select:text;touch-action:manipulation}
 .nrow{display:flex;align-items:center;gap:8px;min-height:44px;background:#1a2638;border:2px solid #111;border-radius:10px;padding:5px 10px;font-size:17px;width:100%;text-align:left}
 .nrow i{width:14px;height:14px;border:2px solid #111;border-radius:4px;flex:none}.nrow span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nrow small{font-size:14px;opacity:.9;white-space:nowrap}
@@ -301,13 +302,15 @@ body.hud2 #top,body.hud2 #mm,body.hud2 #help,body.hud2 #feed,body.hud2 #ammo,bod
   <h2 class="o">Mehrspieler</h2>
   <div class="hint o" id="mpSt">Verbinde …</div>
   <label class="mlab o" for="mpName">Dein Name</label><input class="nin" id="mpName" maxlength="12" autocomplete="off" spellcheck="false">
-  <div class="mlab o">Offene Runden</div><div class="nlist" id="mpList"></div>
+  <div class="co"><div class="mlab o">Offene Runden</div><div class="nlist" id="mpList"></div></div>
+  <div class="po"><label class="mlab o" for="mpCode">Mit Code beitreten</label><div style="display:flex;gap:8px"><input class="nin" id="mpCode" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Code" style="flex:1;min-width:0;text-transform:uppercase;letter-spacing:.12em"><button class="bb o" id="mpJoin" style="width:auto;padding:0 16px">Beitreten</button></div></div>
   <button class="bgo" id="mpNew">Neue Runde eröffnen</button>
-  <div class="hint">Alle öffnen dieses Spiel in Claude: auf dem zweiten Handy mit deinem Konto anmelden oder Freunde über „Teilen“ einladen. Offene Runden tauchen dann hier von selbst auf.</div>
+  <div class="hint co">Alle öffnen dieses Spiel in Claude: auf dem zweiten Handy mit deinem Konto anmelden oder Freunde über „Teilen“ einladen. Offene Runden tauchen dann hier von selbst auf.</div>
   <button class="bb o" id="mpBack">Zurück</button>
 </div></div>
 <div id="mpl" class="ov" role="dialog" aria-label="Lobby"><div class="card">
   <h2 class="o" id="mlT">Lobby</h2>
+  <div class="po"><div class="nrow o"><span>Code: <b id="mlCode" style="font-size:24px;letter-spacing:.12em;color:#ffd21f;user-select:text;-webkit-user-select:text"></b></span><button class="bb o" id="mlShare" style="width:auto;padding:0 16px">Einladen</button></div></div>
   <div class="nlist" id="mlP"></div>
   <div class="mlab o">Spielart</div>
   <div class="seg3" id="mlMode"><button data-m="coop" class="o">Wellen zusammen</button><button data-m="ffa" class="o">Jeder gegen jeden</button><button data-m="team" class="o">Blau gegen Rot</button></div>
@@ -344,6 +347,62 @@ body.hud2 #top,body.hud2 #mm,body.hud2 #help,body.hud2 #feed,body.hud2 #ammo,bod
   <button class="bgo" id="padBack">Fertig</button>
 </div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+/* =====================================================================
+   Mehrspieler ohne Claude: Handy zu Handy über PeerJS (WebRTC).
+   Bildet den „room“-Kanal nach: join, peers, presence, leave.
+   Jeder ist mit jedem verbunden. Einer führt zusätzlich die Tür: er belegt
+   die Adresse mit dem Runden-Code und nennt Neuen die Adressen der anderen.
+   Geht er, übernimmt ein anderer die Tür.
+   ===================================================================== */
+window.P2PRoom=(pre,max)=>{
+  const AB='ABCDEFGHJKMNPQRSTUVWXYZ23456789',rnd=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),b=>AB[b%AB.length]).join(''),wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const COPT={reliable:true,serialization:'json'};
+  let libP=null;
+  const script=u=>new Promise((ok,no)=>{const e=document.createElement('script');e.src=u;e.onload=ok;e.onerror=()=>{e.remove();no(Error('Skript'))};document.head.append(e)});
+  const lib=()=>libP||=(window.Peer?Promise.resolve():script('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js').catch(()=>script('https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'))).catch(e=>{libP=null;throw e});
+  // Peer öffnen; bricht nur die Vermittlung weg, neu anmelden (bestehende Verbindungen laufen weiter)
+  const mk=id=>new Promise((ok,no)=>{const p=new Peer(id),t=setTimeout(()=>{p.destroy();no(Error('timeout'))},12000);let up=false;
+    p.on('open',()=>{if(!up){up=true;clearTimeout(t);ok(p)}});p.on('error',e=>{if(!up){clearTimeout(t);p.destroy();no(e)}});
+    p.on('disconnected',()=>{const f=()=>{if(up&&!p.destroyed&&p.disconnected){try{p.reconnect()}catch(e){}setTimeout(f,4000)}};setTimeout(f,1000)})});
+  async function join(code,host){
+    await lib();const door=pre+code,me=await mk(pre+'x'+rnd(16)),L=new Map(),pend=new Map(),tried=new Map();
+    let dir=null,dead=false,noDoor=0,claiming=false,mine=null,tick=0;
+    const okId=i=>typeof i==='string'&&i.startsWith(pre+'x')&&i.length===pre.length+17&&i!==me.id,open=()=>[...L.values()].filter(o=>o.c.open),ids=()=>open().map(o=>o.c.peer);
+    const send=(c,o)=>{try{if(c.open&&!(c.dataChannel&&c.dataChannel.bufferedAmount>2e5))c.send(o)}catch(e){}};
+    const add=c=>{const id=c.peer,o={c,pr:null,at:0,door:false,t:Date.now()},off=()=>{if(L.get(id)===o)L.delete(id)};const old=L.get(id);
+      // gleichzeitig angerufen: es gilt der Anruf mit der größeren Adresse
+      if(old&&(old.c.open||me.id>id)){c.on('open',()=>c.close());return}if(old)old.c.close();
+      L.set(id,o);c.on('open',()=>{gossip(c);if(mine)send(c,{p:mine})});c.on('close',off);c.on('error',off);c.on('iceStateChanged',s=>{if(s==='failed'||s==='closed'){off();c.close()}});
+      c.on('data',d=>{if(L.get(id)!==o||!d||typeof d!=='object')return;if(d.p&&typeof d.p==='object'){o.pr=d.p;o.at=Date.now()}if(Array.isArray(d.m)){o.door=!!d.d;for(const i of d.m.slice(0,max))if(okId(i)&&!L.has(i)&&me.id>i)call(i)}})};
+    const call=i=>{const n=Date.now();if(dead||L.has(i)||L.size>=max-1||n-(tried.get(i)||0)<5000)return;tried.set(i,n);const c=me.connect(i,COPT);if(c)add(c)};
+    const gossip=c=>send(c,{m:ids(),d:dir?1:0});
+    me.on('connection',c=>{if(dead||!okId(c.peer)||L.size>=max-1){c.on('open',()=>c.close());return}add(c)});
+    me.on('error',()=>{});
+    // Tür: nennt Neuen, wer schon da ist
+    const claim=async()=>{const d=await mk(door);if(dead){d.destroy();return}dir=d;d.on('error',e=>{if(e.type==='unavailable-id'||e.type==='invalid-id'){d.destroy();if(dir===d)dir=null}});
+      d.on('connection',c=>c.on('open',()=>{const n=Date.now();for(const[i,t]of pend)if(n-t>8000||L.has(i))pend.delete(i);const l=[...new Set([me.id,...ids(),...pend.keys()])].filter(i=>i!==c.peer);
+        if(l.length>=max)send(c,{full:1});else{if(okId(c.peer))pend.set(c.peer,n);send(c,{l})}setTimeout(()=>c.close(),1500)}))};
+    const knock=()=>new Promise((ok,no)=>{const c=me.connect(door,COPT);let t=0;const end=(f,v)=>{clearTimeout(t);me.off('error',er);f(v)},er=e=>{if(e.type==='peer-unavailable'&&!String(e.message).includes(door))return;end(no,Error(e.type==='peer-unavailable'?'gone':'net'))};
+      t=setTimeout(()=>end(no,Error('net')),12000);me.on('error',er);c.on('data',d=>{if(d&&d.full)end(no,Error('full'));else if(d&&Array.isArray(d.l))end(ok,d.l.filter(okId).slice(0,max));c.close()})});
+    try{
+      if(host)await claim();
+      else{let l=null;for(let k=0;!l;k++)try{l=await knock()}catch(e){if(k>=1||e.message==='full')throw e;await wait(1500)}
+        l.forEach(call);for(let k=0;k<100&&!(open().length&&(k>=40||open().length>=l.length));k++)await wait(100);if(!open().length)throw Error('net')}
+    }catch(e){dead=true;me.destroy();if(dir)dir.destroy();throw e}
+    const iv=setInterval(()=>{tick++;for(const[i,o]of L)if(!o.c.open&&Date.now()-o.t>15000){L.delete(i);o.c.close()}if(tick%3===0)for(const o of open())gossip(o.c);
+      // Tür verwaist? Nach kurzer, zufälliger Pause übernehmen
+      if(dir||claiming||open().some(o=>o.door)){noDoor=0;return}if(!noDoor)noDoor=Date.now()+4000+Math.random()*4000;else if(Date.now()>noDoor){noDoor=0;claiming=true;claim().catch(()=>{}).finally(()=>{claiming=false;for(const o of open())gossip(o.c)})}},1000);
+    const bye=()=>{if(dead)return;dead=true;clearInterval(iv);removeEventListener('pagehide',bye);if(dir)dir.destroy();me.destroy();L.clear()};addEventListener('pagehide',bye);
+    return{peers:()=>[{peer:me.id,sameTab:true,kind:'viewer',presence:mine,updatedAt:Date.now()},...open().map(o=>({peer:o.c.peer,sameTab:false,kind:'viewer',presence:o.pr,updatedAt:o.at}))],
+      presence:async p=>{mine=p;for(const o of open())send(o.c,{p})},leave:async()=>bye(),connected:()=>!dead}}
+  const url=new URL(location.href),inv=(url.searchParams.get('runde')||'').toUpperCase();
+  const lob={p2p:true,connected:()=>true,peers:()=>[],presence:async()=>{},join,code:()=>rnd(5),clean:s=>String(s).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5),ok:s=>/^[A-Z0-9]{5}$/.test(s),invite:/^[A-Z0-9]{5}$/.test(inv)?inv:'',
+    why:e=>({gone:'Diese Runde gibt es nicht (mehr). Stimmt der Code?',full:'Die Runde ist schon voll.'})[e&&e.message]||'Keine Verbindung. Prüf das Internet und versuch es noch mal.',
+    link:c=>location.origin+location.pathname+'?runde='+c,
+    async share(c,title){const u=lob.link(c);if(navigator.share&&matchMedia('(pointer:coarse)').matches){try{await navigator.share({title,text:'Spiel mit! Code: '+c,url:u})}catch(e){}return''}try{await navigator.clipboard.writeText(u);return'Link kopiert'}catch(e){return'Code: '+c}}};
+  return lob};
+</script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -3152,7 +3211,7 @@ function baseHeal(dt){if(!player.alive)return;const q=player.root.position;for(c
 
 /* ---------- Hauptschleife ---------- */
 const hudC={};
-function setTxt(id,v){if(hudC[id]!==v){hudC[id]=v;$(id).textContent=v}}
+function setTxt(id,v){if(hudC[id]!==v){const e=$(id);if(!e)return;hudC[id]=v;e.textContent=v}}
 let last=performance.now();
 function loop(now){
   const dt=Math.min(.05,(now-last)/1000);last=now;time+=dt;
@@ -3775,7 +3834,8 @@ document.addEventListener('fullscreenchange',()=>{$('ptFull').textContent=docume
 padHints();
 
 /* =====================================================================
-   Mehrspieler: läuft über den „room“-Kanal der Claude-Seite.
+   Mehrspieler: läuft über den „room“-Kanal der Claude-Seite,
+   außerhalb von Claude über den Nachbau P2PRoom (oben).
    Jeder schickt seinen Stand als Presence: s = eigene Position, e = Ereignisse mit
    laufender Nummer, b/w = NPCs und Welle (nur Gastgeber), g = Runde (nur Gastgeber).
    Wer schießt, entscheidet über Treffer; wer getroffen wird, zieht sich selbst ab.
@@ -4002,27 +4062,27 @@ function netInfo(){const g=NET.g;if(g.mode==='coop'){const n=nPlayers();return w
 function nToLobby(){NET.on=false;NET.ready=false;NET.hist=null;NET.phase='';NET.out=false;nDropUnits();for(let i=shells.length-1;i>=0;i--)scene.remove(shells[i].m);shells.length=0;document.body.classList.remove('inmp');$('load').style.display='none';$('sb').classList.remove('show');PL.col='#ffd21f';myRing.material.color.set(PL.col);NET.toMenu();$('menu').classList.remove('show');for(const id of['mpEnd','pad','mp'])$(id).classList.remove('show');renderLobby();$('mpl').classList.add('show')}
 
 /* ---------- Räume: beitreten, verlassen ---------- */
-async function nInit(){const c=window.claude;if(!c||!c.use){NET.err='no';return}
+async function nInit(){const c=window.claude;if(!c||!c.use){if(/^https?:$/.test(location.protocol)){NET.lob=P2PRoom('voxelpanzer-r1-',8);document.body.classList.add('p2p');$('mpCode').value=NET.lob.invite}else NET.err='no';return}
   try{const r=await c.use('room');if(!r){NET.err='no';renderMpIf();return}NET.lob=r;const bad=e=>{NET.err=e&&e.code||'no';NET.lob=null;renderMpIf()};r.onConnection(()=>renderMpIf(),bad)}catch(e){NET.err='no'}renderMpIf()}
-async function nJoin(code,host){if(!NET.lob||NET.joining)return;NET.joining=true;$('mpSt').textContent='Trete bei …';
-  try{const r=await NET.lob.join(code);const now=performance.now();let c=0;
+async function nJoin(code,host){if(!NET.lob||NET.joining)return;let msg='';NET.joining=true;$('mpSt').textContent=host?'Öffne Runde …':'Trete bei …';renderMpIf();
+  try{const r=await NET.lob.join(code,host);const now=performance.now();let c=0;
     Object.assign(NET,{R:r,code,host,term:host?1:0,seenTerm:0,hp:null,noHost:0,g:host?nDefG():null,gid:0,on:false,ready:false,phase:'',peers:new Map(),ring:[],seq:0,wait:[],log:[],hist:null,out:false,k:0,d:0,t0:Date.now(),joinT:now,lastF:now,grace:now+3000,sendT:0,late:!host,team:0,c:0,dead:new Set()});
     const self=()=>r.peers().find(p=>p.sameTab);for(let i=0;i<40&&!self();i++)await new Promise(q=>setTimeout(q,100));const s=self();NET.sid=nSid(s?s.peer:Math.random().toString(36).slice(2));
     if(!host){await new Promise(q=>setTimeout(q,700));const o=r.peers().filter(p=>!p.sameTab&&p.presence&&p.presence.tk!==undefined),used=new Set(o.map(p=>p.presence.c));while(used.has(c)&&c<7)c++;NET.c=c;NET.team=o.filter(p=>p.presence.tm===1).length<o.filter(p=>p.presence.tm!==1).length?1:0}
-    if(NET.R!==r)return;$('mp').classList.remove('show');$('menu').classList.remove('show');renderLobby();$('mpl').classList.add('show')}
-  catch(e){NET.R=null;$('mpSt').textContent='Beitreten hat nicht geklappt – versuch es noch mal.'}finally{NET.joining=false}}
+    if(NET.R!==r)return;$('mp').classList.remove('show');$('menu').classList.remove('show');if(NET.gid)return;renderLobby();$('mpl').classList.add('show')}
+  catch(e){NET.R=null;msg=NET.lob&&NET.lob.p2p?NET.lob.why(e):'Beitreten hat nicht geklappt – versuch es noch mal.'}finally{NET.joining=false;NET.msg=msg;renderMpIf()}}
 function nLeave(){const r=NET.R;NET.R=null;if(r)r.leave().catch(()=>{});if(NET.lob)NET.lob.presence({hst:null}).catch(()=>{});nDropUnits();Object.assign(NET,{on:false,ready:false,host:false,hist:null,phase:'',g:null,gid:0,out:false});NET.peers.clear();for(const s of shells)scene.remove(s.m);shells.length=0;PL.col='#ffd21f';myRing.material.color.set(PL.col);document.body.classList.remove('inmp');$('load').style.display='none';for(const id of['mpl','mpEnd','mp','pad'])$(id).classList.remove('show');$('sb').classList.remove('show')}
 
 /* ---------- Oberfläche ---------- */
 const nHtml=(id,h)=>{const e=$(id);if(e._h!==h){e._h=h;e.innerHTML=h}};
 const NMODE={coop:'Wellen zusammen',ffa:'Jeder gegen jeden',team:'Blau gegen Rot'};
 function renderMpIf(){if($('mp').classList.contains('show'))renderMp()}
-function renderMp(){const ok=NET.lob&&NET.lob.connected();if(!NET.joining)$('mpSt').textContent=NET.err?'Mehrspieler geht nur, wenn du das Spiel angemeldet in Claude öffnest.':ok?'Verbunden':'Verbinde …';$('mpNew').disabled=!ok;
+function renderMp(){const ok=NET.lob&&NET.lob.connected();if(!NET.joining)$('mpSt').textContent=NET.err?'Mehrspieler geht nur, wenn du das Spiel angemeldet in Claude öffnest.':NET.msg?NET.msg:ok?(NET.lob.p2p?'Eröffne eine Runde oder gib den Code von einem Freund ein.':'Verbunden'):'Verbinde …';$('mpNew').disabled=!ok||NET.joining;$('mpJoin').disabled=!ok||NET.joining;
   const L=[];if(ok)for(const p of NET.lob.peers()){const h=p.presence&&p.presence.hst;if(p.sameTab||!h||typeof h!=='object'||!/^vp-[a-z0-9]{4,8}$/.test(h.r)||Date.now()-p.updatedAt>20000)continue;L.push(`<button class="nrow o" data-r="${h.r}"><span>${ncl(h.n)} · ${NMODE[h.m]||''}</span><small>${clamp(h.p|0,1,99)} Spieler${h.s==='run'?' · läuft':''}</small></button>`)}
   nHtml('mpList',L.join('')||'<div class="hint">'+(ok?'Gerade keine – mach eine auf!':'…')+'</div>')}
 function renderLobby(){const g=NET.g,H0=NET.host;if(!NET.R)return;
   const rows=[{me:true,name:NET.name,c:NET.c,team:NET.team,veh:SEL.veh,h:H0}].concat(nHumans().map(P=>({name:P.name,c:P.c,team:P.team,veh:P.veh,h:P===NET.hp})));
-  nHtml('mlP',rows.map(p=>`<div class="nrow o"><i style="background:${g&&g.mode==='team'?TEAMC[p.team]:PCOL[p.c]}"></i><span>${ncl(p.name)}${p.me?' (du)':''}${p.h?' · Gastgeber':''}</span><small>${NAMES[p.veh]||''}</small></div>`).join(''));
+  $('mlCode').textContent=NET.lob&&NET.lob.p2p?NET.code:'';nHtml('mlP',rows.map(p=>`<div class="nrow o"><i style="background:${g&&g.mode==='team'?TEAMC[p.team]:PCOL[p.c]}"></i><span>${ncl(p.name)}${p.me?' (du)':''}${p.h?' · Gastgeber':''}</span><small>${NAMES[p.veh]||''}</small></div>`).join(''));
   $('mlT').textContent='Lobby · '+rows.length+' Spieler';if(!g){$('mlGo').disabled=true;$('mlGo').textContent='Verbinde …';return}
   for(const[id,k,v]of[['mlMode','m',g.mode],['mlCo','d',String(g.diff)],['mlGoal','n',String(g.goal)],['mlBots','n',String(g.bots)]])for(const b of $(id).children){b.classList.toggle('on',b.dataset[k]===v);b.disabled=!H0}
   $('mlVs').style.display=g.mode==='coop'?'none':'';$('mlTeam').style.display=g.mode==='team'?'':'none';$('mlTeam').textContent='Du bist '+TEAMN[NET.team]+' – wechseln';
@@ -4039,11 +4099,15 @@ $('mlGo').addEventListener('click',()=>{audioInit();nGo()});$('meAgain').addEven
 $('meLobby').addEventListener('click',()=>{if(!NET.host)return;NET.g={...NET.g,st:'lobby'};nToLobby()});
 $('mlOut').addEventListener('click',()=>{nLeave();openMp()});$('meOut').addEventListener('click',()=>toMenu());
 $('mpBack').addEventListener('click',()=>{$('mp').classList.remove('show');$('menu').classList.add('show')});
-$('mpNew').addEventListener('click',()=>{audioInit();nJoin('vp-'+Math.random().toString(36).slice(2,8).padEnd(4,'0'),true)});
+$('mpNew').addEventListener('click',()=>{audioInit();nJoin(NET.lob.p2p?NET.lob.code():'vp-'+Math.random().toString(36).slice(2,8).padEnd(4,'0'),true)});
+$('mpCode').addEventListener('input',e=>{e.target.value=NET.lob&&NET.lob.p2p?NET.lob.clean(e.target.value):''});
+const mpCodeGo=()=>{const c=$('mpCode').value;audioInit();if(!NET.lob||!NET.lob.p2p)return;if(NET.lob.ok(c))nJoin(c,false);else{NET.msg='Der Code hat 5 Zeichen.';renderMpIf()}};
+$('mpJoin').addEventListener('click',mpCodeGo);$('mpCode').addEventListener('keydown',e=>{if(e.key==='Enter')mpCodeGo()});
+$('mlShare').addEventListener('click',async()=>{const t=await NET.lob.share(NET.code,'Voxel-Panzer Stadt');if(t)toast(t,1.6)});
 $('mpList').addEventListener('click',e=>{const b=e.target.closest('button');if(b){audioInit();nJoin(b.dataset.r,false)}});
 $('mpName').addEventListener('input',e=>{NET.name=ncl(e.target.value);try{localStorage.setItem('vps-name',NET.name)}catch(e){}});
 $('binfo').addEventListener('click',()=>{if(!NET.on)return;PAD.sb=!PAD.sb;$('sb').innerHTML=nTable();$('sb').classList.toggle('show',PAD.sb)});
-function openMp(){$('menu').classList.remove('show');$('mpName').value=NET.name;renderGarage('lgrid');renderMp();$('mp').classList.add('show')}
+function openMp(){NET.msg='';$('menu').classList.remove('show');$('mpName').value=NET.name;renderGarage('lgrid');renderMp();$('mp').classList.add('show')}
 $('mMp').addEventListener('click',()=>{audioInit();openMp()});$('mPad').addEventListener('click',()=>{audioInit();openPad('menu')});$('pPad').addEventListener('click',()=>openPad('pause'));
 nInit();
 
@@ -4064,7 +4128,8 @@ async function start(d){
 window.__dbg={NET,PAD,PC,nJoin,scene,cam,renderer,crD,own,shells,crumbles,input,get ammo(){return ammo},fire,hitP2:(n,o)=>hitPlayer(n,o),killAll(){for(const b of bots.slice())if(b.wave&&!b.net)killBot(b,'me')},TR,VEH,BOMBS,railBroken,megaBlast,startLevel,LV,LEVELS,LVSAVE,AREAS,buildWorld,get myHp(){return myHp},set myHp(v){myHp=v},hitP:n=>hitPlayer(n,null),get hp(){return myHp},get pal(){return player.alive},get spec(){return spectating()},GAME,SEL,startGame,spawnColumn,get bots(){return bots},traffic,get bBatch(){return bBatch},get props(){return props},set topH(v){topH=v;topManual=true},sim(n){for(let i=0;i<n;i++){time+=.05;trafficUpdate(.05);carContacts()}const o={on:0,off:0,stuck:0};for(const c of traffic){if(c.mode!=='drive'||!c.alive)continue;const q=c.v.root.position,k=W2C(q.x)*N+W2C(q.z);if(rd[k]===1)o.on++;else o.off++;if(c.block>3)o.stuck++}return o},tp(x,z,h){const q=player.root.position;q.set(x,groundH(x,z),z);player.heading=h||0;player.root.rotation.y=h||0;camBase.set(x,30,z-10)},get gone(){return cityGone},get crumbles(){return crumbles.length},get chunks(){return chunks.length},get blds(){return blds},get cityTotal(){return cityTotal},get player(){return player},startBattle,cfg,battle,bots,setVehicle,get camMode(){return camMode},set camMode(v){camMode=v},explodeAt:(x,y,z,t)=>{const s=makeShell(new THREE.Vector3(x,y,z),new THREE.Vector3(),t||'mega',false,'me');explode(s);scene.remove(s.m)}};
 const H=window.claude?.hot;
 H?.snapshot?.(()=>({veh:player.kind,skin:player.skin,ammo,cam:camMode,topH,cfg,sel:SEL}));
-if(H?.ready)H.ready(start);else start(H?.data??{});
+const los=d=>start(d).then(()=>{if(NET.lob&&NET.lob.invite)openMp()});
+if(H?.ready)H.ready(los);else los(H?.data??{});
 }
 
 </script>
